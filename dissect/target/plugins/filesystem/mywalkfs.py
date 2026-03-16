@@ -11,7 +11,7 @@ if TYPE_CHECKING:
 
 from dissect.util.ts import from_unix
 
-from dissect.target.exceptions import FileNotFoundError, UnsupportedPluginError
+from dissect.target.exceptions import UnsupportedPluginError
 from dissect.target.filesystem import LayerFilesystemEntry
 from dissect.target.helpers.magic import magic
 from dissect.target.helpers.record import TargetRecordDescriptor
@@ -42,120 +42,120 @@ FilesystemEntryRecord = TargetRecordDescriptor(
 
 
 class MyWalkFsPlugin(Plugin):
-    """Plugin to acquire filesystem entries."""
+    """Filesystem agnostic plugin to walk filesystem entries with streamlined error handling."""
 
     def check_compatible(self) -> None:
-        if not len(self.target.filesystems):
+        if not self.target.filesystems:
             raise UnsupportedPluginError("No filesystems to walk")
 
     @export(record=FilesystemEntryRecord)
-    @arg("--path", default="/", help="path on target to recursively scan")
+    @arg("--path", default="/", help="path on target to recursively walk")
     @arg("--mimetype", action="store_true", help="enable mimetype lookup of files")
     def my_walk_fs(self, path: str = "/", mimetype: bool = False) -> Iterator[FilesystemEntryRecord]:
-        """Walk a target's filesystem and return all filesystem entries.
-        
+        """Walk target filesystem and yield filesystem entry records.
+
         Args:
-            path: path to recursively walk (default: "/")
-            mimetype: enable mimetype lookup of files (default: False)
-            
+            path: Root path to walk (default "/")
+            mimetype: Enable mimetype detection (default False)
+
         Yields:
-            FilesystemEntryRecord for each filesystem entry.
+            FilesystemEntryRecord for each entry encountered
         """
-        fs_path = self.target.fs.path(path)
-        if not fs_path.exists():
-            self.target.log.error("the given path (%s) does not exist", path)
+        target_path = self.target.fs.path(path)
+
+        if not target_path.exists():
+            self.target.log.error("Path does not exist: %s", path)
             return
-        if not fs_path.is_dir():
-            self.target.log.error("the given path (%s) is not a directory", path)
+
+        if not target_path.is_dir():
+            self.target.log.error("Not a directory: %s", path)
             return
 
         for entry in self.target.fs.recurse(path):
             try:
-                yield from generate_record(self.target, entry, mimetype)
-            except FileNotFoundError as e:  # noqa: PERF203
-                self.target.log.warning("File not found: %s", entry)
-                self.target.log.debug("", exc_info=e)
+                yield self._create_record(entry, mimetype)
             except Exception as e:
-                self.target.log.warning("Exception generating my_walk_fs record for %s: %s", entry, e)
+                self.target.log.warning("Error processing entry %s: %s", entry.path, e)
                 self.target.log.debug("", exc_info=e)
-                continue
 
+    def _create_record(self, entry: FilesystemEntry, include_mimetype: bool) -> FilesystemEntryRecord:
+        """Create a filesystem entry record from a FilesystemEntry object.
 
-def generate_record(
-    target: Target, entry: FilesystemEntry, mimetype: bool
-) -> Iterator[FilesystemEntryRecord]:
-    """Generate a FilesystemEntryRecord from the given FilesystemEntry.
+        Args:
+            entry: The filesystem entry to convert
+            include_mimetype: Whether to detect mimetype
 
-    Args:
-        target: Target instance
-        entry: FilesystemEntry instance
-        mimetype: whether to perform mimetype lookup
+        Returns:
+            FilesystemEntryRecord with populated fields
+        """
+        entry_stat = entry.lstat()
 
-    Yields:
-        FilesystemEntryRecord for the given FilesystemEntry.
-    """
-    entry_stat = entry.lstat()
+        # Collect filesystem types and volume identifiers
+        if isinstance(entry, LayerFilesystemEntry):
+            fs_types = [sub.fs.__type__ for sub in entry.entries]
+            volume_identifiers = [sub.fs.identifier for sub in entry.entries]
+        else:
+            fs_types = [entry.fs.__type__]
+            volume_identifiers = [entry.fs.identifier]
 
-    # Handle LayerFilesystemEntry to get all underlying filesystems
-    if isinstance(entry, LayerFilesystemEntry):
-        fs_types = []
-        volume_identifiers = []
+        # Determine entry type
+        entry_type = self._get_entry_type(entry)
 
-        for sub_entry in entry.entries:
-            fs_types.append(sub_entry.fs.__type__)
-            volume_identifiers.append(sub_entry.fs.identifier)
-    else:
-        fs_types = [entry.fs.__type__]
-        volume_identifiers = [entry.fs.identifier]
+        record_data = {
+            "atime": from_unix(entry_stat.st_atime),
+            "mtime": from_unix(entry_stat.st_mtime),
+            "ctime": from_unix(entry_stat.st_ctime),
+            "btime": from_unix(entry_stat.st_birthtime) if entry_stat.st_birthtime else None,
+            "ino": entry_stat.st_ino,
+            "path": entry.path,
+            "link": entry.readlink() if entry_type == "symlink" else None,
+            "size": entry_stat.st_size,
+            "mode": entry_stat.st_mode,
+            "uid": entry_stat.st_uid,
+            "gid": entry_stat.st_gid,
+            "type": entry_type,
+            "is_suid": bool(entry_stat.st_mode & stat.S_ISUID),
+            "fs_types": fs_types,
+            "volume_identifiers": volume_identifiers,
+        }
 
-    # Determine file type
-    ftype = "unknown"
-    if entry.is_symlink():
-        ftype = "symlink"
-    elif entry.is_dir(follow_symlinks=False):
-        ftype = "dir"
-    elif entry.is_file(follow_symlinks=False):
-        ftype = "file"
+        # Extract extended attributes
+        record_data["attr"] = self._extract_attributes(entry)
 
-    fields = {
-        "atime": from_unix(entry_stat.st_atime),
-        "mtime": from_unix(entry_stat.st_mtime),
-        "ctime": from_unix(entry_stat.st_ctime),
-        "btime": from_unix(entry_stat.st_birthtime) if entry_stat.st_birthtime else None,
-        "ino": entry_stat.st_ino,
-        "path": entry.path,
-        "link": entry.readlink() if ftype == "symlink" else None,
-        "size": entry_stat.st_size,
-        "mode": entry_stat.st_mode,
-        "uid": entry_stat.st_uid,
-        "gid": entry_stat.st_gid,
-        "type": ftype,
-        "is_suid": bool(entry_stat.st_mode & stat.S_ISUID),
-        "fs_types": fs_types,
-        "volume_identifiers": volume_identifiers,
-    }
+        # Extract mimetype if requested
+        if include_mimetype:
+            record_data["mimetype"] = self._extract_mimetype(entry)
 
-    # Get extended attributes
-    try:
-        fields["attr"] = [f"{attr.name}={attr.value.hex()}" for attr in entry.lattr()]
-    except (TypeError, AttributeError, NotImplementedError):
-        # Suppress lattr calls on VirtualDirectory entries, filesystems without implemented attr's
-        pass
-    except Exception as e:
-        target.log.warning("Unable to expand xattr for entry %s: %s", entry.path, e)
-        target.log.debug("", exc_info=e)
+        return FilesystemEntryRecord(**record_data, _target=self.target)
 
-    # Get mimetype if requested
-    if mimetype:
+    @staticmethod
+    def _get_entry_type(entry: FilesystemEntry) -> str:
+        """Determine the type of filesystem entry (file, dir, symlink, unknown)."""
+        if entry.is_symlink():
+            return "symlink"
+        if entry.is_dir(follow_symlinks=False):
+            return "dir"
+        if entry.is_file(follow_symlinks=False):
+            return "file"
+        return "unknown"
+
+    def _extract_attributes(self, entry: FilesystemEntry) -> list[str] | None:
+        """Extract extended attributes from entry, returning None if unavailable."""
         try:
-            fields["mimetype"] = magic.from_entry(entry, mime=True)
-        except (FileNotFoundError, IsADirectoryError):
-            pass
+            attrs = entry.lattr()
+            return [f"{attr.name}={attr.value.hex()}" for attr in attrs]
+        except (TypeError, AttributeError, NotImplementedError):
+            return None
         except Exception as e:
-            target.log.warning("Unable to determine mimetype for entry %s: %s", entry.path, e)
-            target.log.debug("", exc_info=e)
+            self.target.log.debug("Failed to extract xattr for %s: %s", entry.path, e)
+            return None
 
-    yield FilesystemEntryRecord(
-        **fields,
-        _target=target,
-    )
+    def _extract_mimetype(self, entry: FilesystemEntry) -> str | None:
+        """Extract mimetype from entry, returning None if unavailable."""
+        try:
+            return magic.from_entry(entry, mime=True)
+        except (FileNotFoundError, IsADirectoryError):
+            return None
+        except Exception as e:
+            self.target.log.debug("Failed to determine mimetype for %s: %s", entry.path, e)
+            return None
